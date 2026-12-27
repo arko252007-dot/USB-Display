@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Python syntax check
+        run: python3 -m py_compile virtual_display.py tui.py
+
+      - name: Shell syntax check
+        run: bash -n USB-Display install.sh
+
+      - name: Verify executable permissions
+        run: |
+          test -x USB-Display
+          test -x virtual_display.py
+          test -x install.sh

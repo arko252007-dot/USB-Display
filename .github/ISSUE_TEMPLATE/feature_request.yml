@@ -1,0 +1,17 @@
+name: Feature Request
+description: Suggest an improvement, new backend, or feature for USB-Display
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature Description
+      description: What would you like to add or build?
+    validations:
+      required: true
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Use Case
+      description: How would this help users or forks of USB-Display?

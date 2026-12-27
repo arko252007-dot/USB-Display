@@ -1,0 +1,38 @@
+name: Bug Report
+description: Report a bug or compatibility issue with USB-Display
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue clearly and include any terminal error output.
+    validations:
+      required: true
+  - type: input
+    id: os_session
+    attributes:
+      label: Ubuntu / GNOME / Session Type
+      placeholder: "e.g. Ubuntu 26.04, GNOME 50, XDG_SESSION_TYPE=wayland"
+    validations:
+      required: true
+  - type: input
+    id: gpu_encoder
+    attributes:
+      label: GPU & Encoder Used
+      placeholder: "e.g. AMD VA-API / NVIDIA NVENC / x264"
+  - type: input
+    id: android_device
+    attributes:
+      label: Android Device & Browser
+      placeholder: "e.g. Samsung SM-T295, Android 11, Chrome 159"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Run `USB-Display ...`
+        2. ...
