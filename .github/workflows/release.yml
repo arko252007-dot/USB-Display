@@ -18,7 +18,7 @@ jobs:
       - name: Package release archive
         run: |
           mkdir -p dist "dist/USB-Display-${GITHUB_REF_NAME}"
-          cp USB-Display virtual_display.py tui.py index.html install.sh requirements.txt README.md LICENSE "dist/USB-Display-${GITHUB_REF_NAME}/"
+          cp USB-Display virtual_display.py tui.py index.html install.sh requirements.txt README.md CHANGELOG.md CONTRIBUTING.md LICENSE "dist/USB-Display-${GITHUB_REF_NAME}/"
           cp -r assets "dist/USB-Display-${GITHUB_REF_NAME}/"
           chmod +x "dist/USB-Display-${GITHUB_REF_NAME}/USB-Display" "dist/USB-Display-${GITHUB_REF_NAME}/virtual_display.py" "dist/USB-Display-${GITHUB_REF_NAME}/install.sh"
           tar -C dist -czf "dist/USB-Display-${GITHUB_REF_NAME}.tar.gz" "USB-Display-${GITHUB_REF_NAME}"

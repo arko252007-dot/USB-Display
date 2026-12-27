@@ -32,18 +32,19 @@ APT_PKGS=(
   python3-venv
   python3-gi
   gir1.2-gstreamer-1.0
-  gir1.2-gst-plugins-bad-1.0
   gstreamer1.0-pipewire
   gstreamer1.0-plugins-base
-  gstreamer1.0-plugins-good
   gstreamer1.0-plugins-bad
   gstreamer1.0-plugins-ugly
-  gstreamer1.0-nice
   pipewire
   wireplumber
 )
 
 if [[ "$SKIP_APT" -eq 0 ]]; then
+  if ! command -v apt-get >/dev/null 2>&1; then
+    echo "Non-apt distro detected. Install: adb, python3-venv, PyGObject, PipeWire, WirePlumber, GStreamer (base/bad/ugly/pipewire), then run ./install.sh --no-apt" >&2
+    exit 1
+  fi
   MISSING_PKGS=()
   for pkg in "${APT_PKGS[@]}"; do
     if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
