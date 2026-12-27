@@ -3,9 +3,12 @@
 
 import argparse
 import asyncio
+import hmac
 import json
 import os
 import pathlib
+import re
+import secrets
 import shutil
 import signal
 import struct
@@ -46,6 +49,7 @@ PKT_VIDEO_KEY = 1
 PKT_AUDIO_OPUS = 2
 FRAME_HEADER = struct.Struct("<BQ")
 VIRTUAL_SINK_NAME = "usb-display-audio"
+WS_COOKIE_NAME = "usb_display_session"
 
 
 def parse_resolution(value: str) -> tuple[int, int] | None:
@@ -63,8 +67,10 @@ def parse_resolution(value: str) -> tuple[int, int] | None:
         raise argparse.ArgumentTypeError(
             f"Invalid resolution '{value}'. Width and height must be integers."
         ) from exc
-    if width <= 0 or height <= 0:
-        raise argparse.ArgumentTypeError("Resolution width and height must be positive.")
+    if width < 16 or height < 16 or width > 7680 or height > 4320:
+        raise argparse.ArgumentTypeError(
+            "Resolution width must be 16..7680 and height must be 16..4320."
+        )
     return width, height
 
 
@@ -159,7 +165,9 @@ def detect_adb_device(
                 if p.strip()
             ]
             if parts:
-                name = " ".join(parts)
+                cleaned = re.sub(r"[^A-Za-z0-9 ._+-]", "", " ".join(parts)).strip()
+                if cleaned:
+                    name = cleaned[:64]
 
         res = _run_adb(["shell", "wm", "size"], timeout=3, serial=serial)
         if res.returncode == 0:
@@ -397,6 +405,7 @@ class VirtualDisplayServer:
         self._active_ws: web.WebSocketResponse | None = None
         self._active_queue: asyncio.Queue[tuple[int, bytes]] | None = None
         self._ws_lock = threading.Lock()
+        self._ws_token = secrets.token_urlsafe(24)
         self._gop_lock = threading.Lock()
         self._gop_packets: list[bytes] = []
         self._adb_active = False
@@ -587,10 +596,43 @@ class VirtualDisplayServer:
 
     async def _handle_index(self, _request: web.Request) -> web.Response:
         html_path = APP_DIR / "index.html"
-        return web.Response(text=html_path.read_text(encoding="utf-8"), content_type="text/html")
+        resp = web.Response(
+            text=html_path.read_text(encoding="utf-8"),
+            content_type="text/html",
+            headers={
+                "X-Frame-Options": "DENY",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "Cache-Control": "no-store",
+                "Content-Security-Policy": (
+                    "default-src 'self'; "
+                    "script-src 'unsafe-inline'; "
+                    "style-src 'unsafe-inline'; "
+                    "connect-src 'self' ws: wss:; "
+                    "frame-ancestors 'none'"
+                ),
+            },
+        )
+        resp.set_cookie(
+            WS_COOKIE_NAME,
+            self._ws_token,
+            path="/",
+            httponly=True,
+            samesite="Strict",
+        )
+        return resp
 
-    async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
-        ws = web.WebSocketResponse(max_msg_size=0)
+    async def _handle_ws(self, request: web.Request) -> web.StreamResponse:
+        origin = request.headers.get("Origin", "")
+        allowed_origins = {
+            f"http://localhost:{self.port}",
+            f"http://127.0.0.1:{self.port}",
+        }
+        cookie_token = request.cookies.get(WS_COOKIE_NAME, "")
+        if origin not in allowed_origins or not hmac.compare_digest(cookie_token, self._ws_token):
+            return web.Response(status=403, text="Forbidden")
+
+        ws = web.WebSocketResponse(max_msg_size=4096)
         await ws.prepare(request)
 
         send_queue: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue(maxsize=200)
@@ -1334,6 +1376,14 @@ def main() -> int:
         help="Disable the full-screen terminal UI dashboard and print plain logs",
     )
     args = parser.parse_args()
+    if not (1 <= args.port <= 65535):
+        parser.error("--port must be between 1 and 65535")
+    if not (1 <= args.fps <= 120):
+        parser.error("--fps must be between 1 and 120")
+    if not (100 <= args.bitrate <= 50000):
+        parser.error("--bitrate must be between 100 and 50000 kbps")
+    if args.serial is not None and not re.fullmatch(r"[A-Za-z0-9.:_-]+", args.serial):
+        parser.error("--serial contains unsupported characters")
     use_tui = (not args.no_tui) and sys.stdout.isatty()
 
     Gst.init(None)
