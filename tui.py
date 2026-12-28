@@ -55,6 +55,7 @@ class DisplayState:
     audio_enabled: bool = False
     adb_tunnel: bool = False
     port: int = 8443
+    launch_url: str = ""
     stay_awake: bool = False
     client_connected: bool = False
     client_ip: str = "-"
@@ -208,6 +209,7 @@ class TerminalUI:
                 audio_enabled=self.state.audio_enabled,
                 adb_tunnel=self.state.adb_tunnel,
                 port=self.state.port,
+                launch_url=self.state.launch_url,
                 stay_awake=self.state.stay_awake,
                 client_connected=self.state.client_connected,
                 client_ip=self.state.client_ip,
@@ -290,8 +292,11 @@ class TerminalUI:
             f"{SLATE}Mode:{RESET} {CYAN}USB-Only (127.0.0.1){RESET}"
         )
         metrics_box = self._box("TELEMETRY", [metrics_line], content_w, SLATE)
+        one_time_box: list[str] = []
+        if st.launch_url:
+            one_time_box = self._box("ONE-TIME URL", [f"{CYAN}{st.launch_url}{RESET}"], content_w, YELLOW)
 
-        used_rows = len(banner) + 2 + len(cards) + len(metrics_box) + 5
+        used_rows = len(banner) + 2 + len(cards) + len(metrics_box) + len(one_time_box) + 5
         avail_events = max(2, min(7, rows - used_rows))
         ev_list = list(st.events)[-avail_events:]
         while len(ev_list) < avail_events:
@@ -312,6 +317,7 @@ class TerminalUI:
             subtitle_line,
             *cards,
             *metrics_box,
+            *one_time_box,
             *events_box,
             footer_line,
         ]

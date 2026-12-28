@@ -62,6 +62,23 @@
     #stage:-webkit-full-screen #hud {
       display: none;
     }
+    #notice {
+      position: fixed;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      text-align: center;
+      background: rgba(0, 0, 0, 0.88);
+      color: #f8fafc;
+      font-size: 18px;
+      font-weight: 600;
+      z-index: 20;
+    }
+    #notice.show {
+      display: flex;
+    }
     #status-dot {
       width: 8px;
       height: 8px;
@@ -93,6 +110,7 @@
 <body>
   <div id="stage">
     <canvas id="screen" width="1920" height="1080"></canvas>
+    <div id="notice"></div>
     <div id="hud">
       <span id="status-dot"></span>
       <span id="status-text">Connecting...</span>
@@ -107,6 +125,7 @@
     const hudEl = document.getElementById("hud");
     const fsBtn = document.getElementById("fs-btn");
     const stageEl = document.getElementById("stage");
+    const noticeEl = document.getElementById("notice");
 
     let ws = null;
     let decoder = null;
@@ -447,6 +466,7 @@
         if (!gotKeyframe) {
           if (!isKey) return;
           gotKeyframe = true;
+          noticeEl.classList.remove("show");
           setStatus("live", "Live");
           setTimeout(() => requestAutoFullscreen(2), 400);
         }
@@ -466,7 +486,7 @@
         }
       };
 
-      ws.onclose = (event) => {
+      ws.onclose = async (event) => {
         releaseWakeLock();
         setAudioActive(false);
         if (statsTimer) {
@@ -475,14 +495,30 @@
         }
         if (event.code === 4009) {
           setStatus("error", "Busy (another device connected)");
-        } else {
-          setStatus("error", "Disconnected — reconnecting...");
-          if (!reconnectTimer) {
-            reconnectTimer = setTimeout(() => {
-              reconnectTimer = null;
-              connect();
-            }, 1500);
+          return;
+        }
+        let expired = false;
+        try {
+          const res = await fetch("/", { credentials: "same-origin", cache: "no-store" });
+          if (res.status === 401 || res.status === 403) {
+            expired = true;
           }
+        } catch (_) {}
+        if (expired) {
+          if (decoder && decoder.state !== "closed") {
+            decoder.close();
+          }
+          setStatus("error", "Session expired — reopen from the PC");
+          noticeEl.textContent = "Session expired — reopen from the PC";
+          noticeEl.classList.add("show");
+          return;
+        }
+        setStatus("error", "Disconnected — reconnecting...");
+        if (!reconnectTimer) {
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            connect();
+          }, 1500);
         }
       };
 

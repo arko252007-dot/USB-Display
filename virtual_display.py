@@ -457,6 +457,8 @@ class VirtualDisplayServer:
         self._active_queue: asyncio.Queue[tuple[int, bytes]] | None = None
         self._ws_lock = threading.Lock()
         self._ws_token = secrets.token_urlsafe(24)
+        self._token_lock = threading.Lock()
+        self._launch_token: str | None = None
         self._gop_lock = threading.Lock()
         self._gop_packets: list[bytes] = []
         self._adb_active = False
@@ -741,33 +743,87 @@ class VirtualDisplayServer:
             await self._runner.cleanup()
             self._runner = None
 
-    async def _handle_index(self, _request: web.Request) -> web.Response:
-        html_path = APP_DIR / "index.html"
-        resp = web.Response(
-            text=html_path.read_text(encoding="utf-8"),
+    def _issue_launch_token(self) -> str:
+        """Issue and store a fresh single-use launch token."""
+        token = secrets.token_urlsafe(24)
+        with self._token_lock:
+            self._launch_token = token
+        if self.tui is not None and not self._open_on_device:
+            self.tui.state.launch_url = f"http://localhost:{self.port}/?token={token}"
+        return token
+
+    def _consume_launch_token(self, candidate: str) -> bool:
+        """Validate and atomically consume a single-use launch token."""
+        if not candidate:
+            return False
+        with self._token_lock:
+            expected = self._launch_token
+            if not expected or not hmac.compare_digest(candidate, expected):
+                return False
+            self._launch_token = None
+        if self.tui is not None:
+            self.tui.state.launch_url = ""
+        return True
+
+    def _security_headers(self) -> dict[str, str]:
+        """Return standard HTTP security headers for HTML and redirect responses."""
+        return {
+            "X-Frame-Options": "DENY",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": (
+                "default-src 'self'; "
+                "script-src 'unsafe-inline'; "
+                "style-src 'unsafe-inline'; "
+                "connect-src 'self' ws: wss:; "
+                "frame-ancestors 'none'"
+            ),
+        }
+
+    async def _handle_index(self, request: web.Request) -> web.StreamResponse:
+        cookie_token = request.cookies.get(WS_COOKIE_NAME, "")
+        if cookie_token and hmac.compare_digest(cookie_token, self._ws_token):
+            html_path = APP_DIR / "index.html"
+            return web.Response(
+                text=html_path.read_text(encoding="utf-8"),
+                content_type="text/html",
+                headers=self._security_headers(),
+            )
+
+        launch_token = request.query.get("token", "")
+        if launch_token and self._consume_launch_token(launch_token):
+            resp = web.HTTPFound("/", headers=self._security_headers())
+            resp.set_cookie(
+                WS_COOKIE_NAME,
+                self._ws_token,
+                path="/",
+                httponly=True,
+                samesite="Lax",
+            )
+            return resp
+
+        stale_html = (
+            "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'/>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1.0'/>"
+            "<title>USB-Display</title>"
+            "<style>body{margin:0;height:100vh;display:flex;align-items:center;"
+            "justify-content:center;background:#090c12;color:#f8fafc;"
+            "font-family:system-ui,-apple-system,sans-serif;text-align:center;padding:24px;}"
+            ".card{max-width:440px;padding:24px 28px;border-radius:16px;"
+            "background:#111827;border:1px solid #1f2937;}"
+            "h1{margin:0 0 10px;font-size:20px;}p{margin:0;color:#94a3b8;font-size:15px;line-height:1.5;}"
+            "</style></head><body><div class='card'>"
+            "<h1>Session expired</h1>"
+            "<p>Please reopen USB-Display from the PC (press [O] in USB-Display or use the one-time URL printed on the PC).</p>"
+            "</div></body></html>"
+        )
+        return web.Response(
+            status=403,
+            text=stale_html,
             content_type="text/html",
-            headers={
-                "X-Frame-Options": "DENY",
-                "X-Content-Type-Options": "nosniff",
-                "Referrer-Policy": "no-referrer",
-                "Cache-Control": "no-store",
-                "Content-Security-Policy": (
-                    "default-src 'self'; "
-                    "script-src 'unsafe-inline'; "
-                    "style-src 'unsafe-inline'; "
-                    "connect-src 'self' ws: wss:; "
-                    "frame-ancestors 'none'"
-                ),
-            },
+            headers=self._security_headers(),
         )
-        resp.set_cookie(
-            WS_COOKIE_NAME,
-            self._ws_token,
-            path="/",
-            httponly=True,
-            samesite="Strict",
-        )
-        return resp
 
     async def _handle_ws(self, request: web.Request) -> web.StreamResponse:
         origin = request.headers.get("Origin", "")
@@ -960,6 +1016,11 @@ class VirtualDisplayServer:
             self.stop()
             return
 
+        no_open_url: str | None = None
+        if not self._open_on_device:
+            tok = self._issue_launch_token()
+            no_open_url = f"http://localhost:{self.port}/?token={tok}"
+
         if self.tui is not None:
             self.tui.state.monitor_name = self._connector_name
             self.tui.state.monitor_active = True
@@ -971,7 +1032,10 @@ class VirtualDisplayServer:
             print(f"Encoder: {self.encoder_label}")
             if not self._adb_active:
                 print(f"Run in another terminal if using USB debugging: adb reverse tcp:{self.port} tcp:{self.port}")
-            print(f"Open on {self._device_label} (Chrome): http://localhost:{self.port}")
+            if no_open_url:
+                print(f"Open on {self._device_label} (one-time URL): {no_open_url}")
+            else:
+                print(f"Open on {self._device_label} (Chrome): http://localhost:{self.port}")
             print("Press Ctrl+C to stop and remove the virtual monitor.")
 
         if self._adb_active and self._open_on_device:
@@ -1119,7 +1183,9 @@ class VirtualDisplayServer:
         """Open the localhost display URL in Chrome Custom Tabs on the connected ADB device."""
         if not self._adb_serial or self._stopped:
             return False
-        url = f"http://localhost:{self.port}"
+        token = self._issue_launch_token()
+        launch_url = f"http://localhost:{self.port}/?token={token}"
+        display_url = f"http://localhost:{self.port}"
         try:
             _run_adb(["shell", "input", "keyevent", "KEYCODE_WAKEUP"], timeout=3, serial=self._adb_serial)
             res = _run_adb(
@@ -1135,7 +1201,7 @@ class VirtualDisplayServer:
                     "android.support.customtabs.extra.SESSION",
                     "true",
                     "-d",
-                    url,
+                    launch_url,
                 ],
                 timeout=5,
                 serial=self._adb_serial,
@@ -1149,14 +1215,14 @@ class VirtualDisplayServer:
                         "-a",
                         "android.intent.action.VIEW",
                         "-d",
-                        url,
+                        launch_url,
                     ],
                     timeout=5,
                     serial=self._adb_serial,
                 )
             if res.returncode != 0:
                 return False
-            self._log(f"Launched {url} on {self._device_label}")
+            self._log(f"Launched {display_url} on {self._device_label}")
             with self._ws_lock:
                 was_already_connected = self._active_ws is not None
             if was_already_connected:
