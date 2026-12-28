@@ -25,6 +25,18 @@ cd USB-Display
 ```
 </details>
 
+<details>
+<summary>Upgrading from an earlier version (e.g. v1.0.0)</summary>
+
+If you installed from Git:
+```bash
+cd USB-Display
+git pull
+```
+
+If you downloaded a release tarball, extract the new archive and run `./install.sh --no-apt` so `~/.local/bin/USB-Display` updates to the new release folder.
+</details>
+
 ### 2. Enable USB Debugging on Your Android Device
 1. Open **Settings → About device** and tap **Build number** 7 times.
 2. Open **Settings → System → Developer options** and turn on **USB debugging**.
