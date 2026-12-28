@@ -92,38 +92,87 @@ def _run_adb(
     )
 
 
-def resolve_adb_device(requested_serial: str | None = None) -> tuple[str | None, str | None]:
-    """Resolve an authorized ADB device serial and optional status note/warning."""
-    if shutil.which("adb") is None:
-        return None, "adb not installed (run: sudo apt install adb)"
-
-    try:
-        res = _run_adb(["devices"], timeout=4)
-    except Exception as exc:
-        return None, f"adb check failed: {exc}"
-
-    if res.returncode != 0:
-        err = res.stderr.strip() or res.stdout.strip() or "adb devices failed"
-        return None, err
-
+def _parse_adb_devices(output: str) -> tuple[list[str], list[str], list[str]]:
+    """Parse 'adb devices' output into authorized, unauthorized, and transient/offline lists."""
     authorized: list[str] = []
     unauthorized: list[str] = []
     offline: list[str] = []
-    for line in res.stdout.splitlines()[1:]:
+    for line in output.splitlines()[1:]:
         parts = line.split()
         if len(parts) < 2:
             continue
         ser, state = parts[0], parts[1]
         if state == "device":
             authorized.append(ser)
+        elif state in ("offline", "authorizing", "connecting"):
+            offline.append(ser)
         elif state == "unauthorized":
             unauthorized.append(ser)
-        elif state == "offline":
-            offline.append(ser)
+    return authorized, unauthorized, offline
+
+
+def resolve_adb_device(
+    requested_serial: str | None = None, wait_seconds: float = 6.0
+) -> tuple[str | None, str | None]:
+    """Resolve an authorized ADB device serial, waiting briefly through cold daemon/USB handshakes."""
+    if shutil.which("adb") is None:
+        return None, "adb not installed (run: sudo apt install adb)"
+
+    try:
+        srv_res = _run_adb(["start-server"], timeout=6)
+    except Exception as exc:
+        return None, f"adb start-server failed: {exc}"
+
+    if srv_res.returncode != 0:
+        err = srv_res.stderr.strip() or srv_res.stdout.strip() or "adb start-server failed"
+        if requested_serial:
+            raise RuntimeError(err)
+        return None, err
+
+    start_time = time.monotonic()
+    deadline = start_time + max(0.0, wait_seconds)
+    empty_deadline = start_time + min(1.0, max(0.0, wait_seconds))
+    last_err: str | None = None
+    unauthorized: list[str] = []
+    offline: list[str] = []
+
+    while True:
+        try:
+            res = _run_adb(["devices"], timeout=4)
+        except Exception as exc:
+            last_err = f"adb check failed: {exc}"
+            res = None
+
+        if res is not None and res.returncode != 0:
+            last_err = res.stderr.strip() or res.stdout.strip() or "adb devices failed"
+            res = None
+
+        if res is not None:
+            authorized, unauthorized, offline = _parse_adb_devices(res.stdout)
+            if requested_serial:
+                if requested_serial in authorized:
+                    return requested_serial, None
+            elif authorized:
+                note = None
+                if len(authorized) > 1:
+                    note = f"Multiple ADB devices found; using {authorized[0]} (pass --serial to select another)"
+                return authorized[0], note
+
+            has_transient = bool(offline) if not requested_serial else (requested_serial in offline)
+            now = time.monotonic()
+            if has_transient and now < deadline:
+                time.sleep(0.4)
+                continue
+            if not (authorized or unauthorized or offline) and now < empty_deadline:
+                time.sleep(0.35)
+                continue
+        elif time.monotonic() < empty_deadline:
+            time.sleep(0.35)
+            continue
+
+        break
 
     if requested_serial:
-        if requested_serial in authorized:
-            return requested_serial, None
         if requested_serial in unauthorized:
             raise RuntimeError(
                 f"ADB device '{requested_serial}' is unauthorized — tap 'Allow USB debugging' on the device."
@@ -134,11 +183,8 @@ def resolve_adb_device(requested_serial: str | None = None) -> tuple[str | None,
             )
         raise RuntimeError(f"ADB device '{requested_serial}' not found.")
 
-    if authorized:
-        note = None
-        if len(authorized) > 1:
-            note = f"Multiple ADB devices found; using {authorized[0]} (pass --serial to select another)"
-        return authorized[0], note
+    if last_err:
+        return None, last_err
     if unauthorized:
         return None, f"ADB device {unauthorized[0]} unauthorized — tap 'Allow USB debugging' on device"
     if offline:
@@ -357,6 +403,7 @@ class VirtualDisplayServer:
         audio: bool = False,
         device_name: str | None = None,
         adb_serial: str | None = None,
+        requested_serial: str | None = None,
         tap_xy: tuple[int, int] = (400, 400),
         adb_note: str | None = None,
         use_tui: bool = True,
@@ -372,8 +419,12 @@ class VirtualDisplayServer:
         self._audio_requested = audio
         self._device_label = device_name or "Device"
         self._adb_serial = adb_serial
+        self._requested_serial = requested_serial
         self._tap_xy = tap_xy
         self._adb_note = adb_note
+        self._adb_lock = threading.Lock()
+        self._adb_watcher_id: int | None = None
+        self._browser_opened_once = False
 
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         preflight_check(self.bus)
@@ -535,14 +586,110 @@ class VirtualDisplayServer:
         )
 
         self._start_http_server()
-        self._adb_active = setup_adb_reverse(self.port, serial=self._adb_serial)
+        with self._adb_lock:
+            self._ensure_adb_tunnel_locked(log_missing=True)
+        if self._adb_watcher_id is None:
+            self._adb_watcher_id = GLib.timeout_add_seconds(2, self._schedule_adb_recovery)
+
+    def _has_adb_reverse(self, serial: str) -> bool:
+        """Check whether adb reverse is currently forwarding the target port."""
+        try:
+            res = _run_adb(["reverse", "--list"], timeout=3, serial=serial)
+        except Exception:
+            return False
+        if res.returncode != 0:
+            return False
+        needle = f"tcp:{self.port}"
+        return any(needle in line for line in res.stdout.splitlines())
+
+    def _ensure_adb_tunnel_locked(self, log_missing: bool = False) -> bool:
+        """Ensure an authorized ADB device is attached and adb reverse + stay-awake are active."""
+        if self._stopped:
+            return False
+        serial = self._adb_serial
+        if serial:
+            try:
+                res = _run_adb(["get-state"], timeout=2, serial=serial)
+                if res.returncode != 0 or res.stdout.strip() != "device":
+                    serial = None
+            except Exception:
+                serial = None
+
+        if not serial:
+            try:
+                serial, _note = resolve_adb_device(self._requested_serial, wait_seconds=0.0)
+            except Exception:
+                serial = None
+            if serial:
+                self._adb_serial = serial
+                name, size, tap_xy = detect_adb_device(serial)
+                if name:
+                    self._device_label = name
+                    if self.tui is not None:
+                        self.tui.state.device_name = name
+                self._tap_xy = tap_xy
+                if size and size != (self.width, self.height):
+                    self._log(
+                        f"Detected {self._device_label} ({size[0]}x{size[1]}); monitor active at {self.width}x{self.height}"
+                    )
+            else:
+                self._adb_serial = None
+
+        if not serial:
+            self._adb_active = False
+            self._browser_opened_once = False
+            if self.tui is not None:
+                self.tui.state.adb_tunnel = False
+                self.tui.state.stay_awake = False
+            if log_missing:
+                self._log(f"ADB reverse inactive; run: adb reverse tcp:{self.port} tcp:{self.port}", err=True)
+            return False
+
+        was_active = self._adb_active
+        has_rev = self._has_adb_reverse(serial)
+        if not has_rev:
+            has_rev = setup_adb_reverse(self.port, serial=serial)
+        self._adb_active = has_rev
         if self.tui is not None:
-            self.tui.state.adb_tunnel = self._adb_active
-        if self._adb_active:
-            self._enable_adb_stay_awake()
-            self._log(f"USB tunnel ready (adb reverse tcp:{self.port})")
-        else:
+            self.tui.state.adb_tunnel = has_rev
+        if has_rev:
+            if not was_active or self._prev_stay_on is None:
+                self._enable_adb_stay_awake()
+            if not was_active:
+                self._log(f"USB tunnel ready on {self._device_label} (adb reverse tcp:{self.port})")
+        elif log_missing:
             self._log(f"ADB reverse inactive; run: adb reverse tcp:{self.port} tcp:{self.port}", err=True)
+        return has_rev
+
+    def _schedule_adb_recovery(self) -> bool:
+        """Periodically verify or recover the ADB tunnel and open the browser on reconnect."""
+        if self._stopped:
+            self._adb_watcher_id = None
+            return GLib.SOURCE_REMOVE
+        with self._ws_lock:
+            ws = self._active_ws
+        if ws is not None and not ws.closed:
+            return GLib.SOURCE_CONTINUE
+
+        def _worker() -> None:
+            if not self._adb_lock.acquire(blocking=False):
+                return
+            try:
+                if self._stopped:
+                    return
+                if self._ensure_adb_tunnel_locked(log_missing=False):
+                    if (
+                        self._open_on_device
+                        and not self._browser_opened_once
+                        and self.pipeline is not None
+                    ):
+                        if self._launch_device_browser_locked():
+                            self._browser_opened_once = True
+            finally:
+                self._adb_lock.release()
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return GLib.SOURCE_CONTINUE
 
     def _start_http_server(self) -> None:
         ready = threading.Event()
@@ -719,7 +866,7 @@ class VirtualDisplayServer:
             return GLib.SOURCE_REMOVE
         new_connectors = self._get_connectors() - self._connectors_before
         if not new_connectors:
-            if self._monitor_retries < 5:
+            if self._monitor_retries < 16:
                 self._monitor_retries += 1
                 GLib.timeout_add(250, self._start_monitor_capture)
                 return GLib.SOURCE_REMOVE
@@ -822,9 +969,7 @@ class VirtualDisplayServer:
         else:
             print(f"Virtual monitor active: {self.width}x{self.height} @ {self.fps} fps (cursor embedded)")
             print(f"Encoder: {self.encoder_label}")
-            if self._adb_active:
-                print(f"USB tunnel ready (adb reverse tcp:{self.port} tcp:{self.port}).")
-            else:
+            if not self._adb_active:
                 print(f"Run in another terminal if using USB debugging: adb reverse tcp:{self.port} tcp:{self.port}")
             print(f"Open on {self._device_label} (Chrome): http://localhost:{self.port}")
             print("Press Ctrl+C to stop and remove the virtual monitor.")
@@ -956,58 +1101,71 @@ class VirtualDisplayServer:
             pass
 
     def _launch_device_browser(self) -> None:
-        if not self._adb_serial:
-            self._log("No authorized ADB device to launch browser on.", err=True)
-            return
+        """Ensure the ADB tunnel is up and launch the viewer URL on the device."""
 
         def _launch() -> None:
-            url = f"http://localhost:{self.port}"
-            try:
-                _run_adb(["shell", "input", "keyevent", "KEYCODE_WAKEUP"], timeout=3, serial=self._adb_serial)
+            with self._adb_lock:
+                if self._stopped:
+                    return
+                if not self._ensure_adb_tunnel_locked(log_missing=False):
+                    self._log("No authorized ADB device to launch browser on.", err=True)
+                    return
+                if self._launch_device_browser_locked():
+                    self._browser_opened_once = True
+
+        threading.Thread(target=_launch, daemon=True).start()
+
+    def _launch_device_browser_locked(self) -> bool:
+        """Open the localhost display URL in Chrome Custom Tabs on the connected ADB device."""
+        if not self._adb_serial or self._stopped:
+            return False
+        url = f"http://localhost:{self.port}"
+        try:
+            _run_adb(["shell", "input", "keyevent", "KEYCODE_WAKEUP"], timeout=3, serial=self._adb_serial)
+            res = _run_adb(
+                [
+                    "shell",
+                    "am",
+                    "start",
+                    "-p",
+                    "com.android.chrome",
+                    "-a",
+                    "android.intent.action.VIEW",
+                    "--ez",
+                    "android.support.customtabs.extra.SESSION",
+                    "true",
+                    "-d",
+                    url,
+                ],
+                timeout=5,
+                serial=self._adb_serial,
+            )
+            if res.returncode != 0:
                 res = _run_adb(
                     [
                         "shell",
                         "am",
                         "start",
-                        "-p",
-                        "com.android.chrome",
                         "-a",
                         "android.intent.action.VIEW",
-                        "--ez",
-                        "android.support.customtabs.extra.SESSION",
-                        "true",
                         "-d",
                         url,
                     ],
                     timeout=5,
                     serial=self._adb_serial,
                 )
-                if res.returncode != 0:
-                    _run_adb(
-                        [
-                            "shell",
-                            "am",
-                            "start",
-                            "-a",
-                            "android.intent.action.VIEW",
-                            "-d",
-                            url,
-                        ],
-                        timeout=5,
-                        serial=self._adb_serial,
-                    )
-                self._log(f"Launched {url} on {self._device_label}")
-                was_already_connected = False
-                with self._ws_lock:
-                    was_already_connected = self._active_ws is not None
-                if was_already_connected:
-                    time.sleep(1.5)
-                    if not self._stopped and not self._fs_triggered_for_conn:
-                        self._trigger_device_fullscreen()
-            except Exception:
-                pass
-
-        threading.Thread(target=_launch, daemon=True).start()
+            if res.returncode != 0:
+                return False
+            self._log(f"Launched {url} on {self._device_label}")
+            with self._ws_lock:
+                was_already_connected = self._active_ws is not None
+            if was_already_connected:
+                time.sleep(1.5)
+                if not self._stopped and not self._fs_triggered_for_conn:
+                    self._trigger_device_fullscreen()
+            return True
+        except Exception:
+            return False
 
     def _trigger_device_fullscreen(self) -> None:
         if not (self._adb_active and self._open_on_device and self._adb_serial):
@@ -1264,6 +1422,10 @@ class VirtualDisplayServer:
             return
         self._stopped = True
 
+        if self._adb_watcher_id is not None:
+            GLib.source_remove(self._adb_watcher_id)
+            self._adb_watcher_id = None
+
         if self.tui is not None:
             self.tui.stop()
             self.tui = None
@@ -1386,6 +1548,8 @@ def main() -> int:
         parser.error("--serial contains unsupported characters")
     use_tui = (not args.no_tui) and sys.stdout.isatty()
 
+    os.environ.setdefault("VK_DRIVER_FILES", "/dev/null")
+    os.environ.setdefault("VK_ICD_FILENAMES", "/dev/null")
     Gst.init(None)
     try:
         adb_serial, adb_note = resolve_adb_device(args.serial)
@@ -1414,10 +1578,13 @@ def main() -> int:
             audio=args.audio,
             device_name=device_name,
             adb_serial=adb_serial,
+            requested_serial=args.serial,
             tap_xy=tap_xy,
             adb_note=adb_note,
             use_tui=use_tui,
         )
+    except KeyboardInterrupt:
+        return 130
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
