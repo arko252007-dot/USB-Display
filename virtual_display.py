@@ -1271,21 +1271,28 @@ class VirtualDisplayServer:
         if not self._adb_serial:
             return
         try:
-            prev = _run_adb(
-                ["shell", "settings", "get", "global", "stay_on_while_plugged_in"],
-                timeout=3,
-                serial=self._adb_serial,
-            )
-            if prev.returncode == 0:
-                val = prev.stdout.strip()
-                self._prev_stay_on = val if val and val != "null" else "0"
-                _run_adb(
-                    ["shell", "settings", "put", "global", "stay_on_while_plugged_in", "3"],
+            if self._prev_stay_on is None:
+                prev = _run_adb(
+                    ["shell", "settings", "get", "global", "stay_on_while_plugged_in"],
                     timeout=3,
                     serial=self._adb_serial,
                 )
-                if self.tui is not None:
-                    self.tui.state.stay_awake = True
+                if prev.returncode != 0:
+                    return
+                val = prev.stdout.strip()
+                self._prev_stay_on = val if val and val != "null" else "0"
+            try:
+                prev_int = int(self._prev_stay_on)
+            except ValueError:
+                prev_int = 0
+            target = str(prev_int | 3)
+            _run_adb(
+                ["shell", "settings", "put", "global", "stay_on_while_plugged_in", target],
+                timeout=3,
+                serial=self._adb_serial,
+            )
+            if self.tui is not None:
+                self.tui.state.stay_awake = True
         except Exception:
             pass
 
