@@ -1167,17 +1167,32 @@ class VirtualDisplayServer:
         except Exception:
             return False
 
+    def _is_custom_tab_focused(self) -> bool:
+        """Return True if Chrome CustomTabActivity is currently the focused Android window."""
+        if not self._adb_serial:
+            return False
+        win = _run_adb(["shell", "dumpsys", "window", "displays"], timeout=3, serial=self._adb_serial)
+        if win.returncode != 0:
+            return False
+        for line in win.stdout.splitlines():
+            if "mCurrentFocus" in line:
+                return "CustomTabActivity" in line
+        return False
+
     def _trigger_device_fullscreen(self) -> None:
+        """Trigger fullscreen via ADB tap only when CustomTabActivity is focused."""
         if not (self._adb_active and self._open_on_device and self._adb_serial):
             return
         now = time.monotonic()
         if now - self._last_fs_tap < 2.0:
             return
         self._last_fs_tap = now
-        self._fs_triggered_for_conn = True
 
         def _tap() -> None:
             try:
+                if self._stopped or not self._is_custom_tab_focused():
+                    return
+                self._fs_triggered_for_conn = True
                 tx, ty = self._tap_xy
                 _run_adb(["shell", "input", "tap", str(tx), str(ty)], timeout=3, serial=self._adb_serial)
                 self._log(f"Triggered fullscreen on {self._device_label}")
@@ -1228,13 +1243,7 @@ class VirtualDisplayServer:
         try:
             time.sleep(0.25)
             for _ in range(2):
-                win = _run_adb(["shell", "dumpsys", "window", "displays"], timeout=3, serial=self._adb_serial)
-                focused = ""
-                for line in win.stdout.splitlines():
-                    if "mCurrentFocus" in line:
-                        focused = line
-                        break
-                if "CustomTabActivity" not in focused:
+                if not self._is_custom_tab_focused():
                     break
                 _run_adb(["shell", "input", "keyevent", "KEYCODE_BACK"], timeout=3, serial=self._adb_serial)
                 time.sleep(0.35)
