@@ -765,6 +765,17 @@ class VirtualDisplayServer:
             self.tui.state.launch_url = ""
         return True
 
+    def _is_valid_host(self, request: web.Request) -> bool:
+        """Verify the HTTP Host header matches this loopback address and port."""
+        hosts = request.headers.getall("Host", [])
+        if len(hosts) != 1:
+            return False
+        host = hosts[0].strip().lower()
+        allowed = {f"localhost:{self.port}", f"127.0.0.1:{self.port}"}
+        if self.port == 80:
+            allowed.update({"localhost", "127.0.0.1"})
+        return host in allowed
+
     def _security_headers(self) -> dict[str, str]:
         """Return standard HTTP security headers for HTML and redirect responses."""
         return {
@@ -776,12 +787,15 @@ class VirtualDisplayServer:
                 "default-src 'self'; "
                 "script-src 'unsafe-inline'; "
                 "style-src 'unsafe-inline'; "
-                "connect-src 'self' ws: wss:; "
+                f"connect-src 'self' ws://localhost:{self.port} ws://127.0.0.1:{self.port}; "
                 "frame-ancestors 'none'"
             ),
         }
 
     async def _handle_index(self, request: web.Request) -> web.StreamResponse:
+        if not self._is_valid_host(request):
+            return web.Response(status=403, text="Forbidden")
+
         cookie_token = request.cookies.get(WS_COOKIE_NAME, "")
         if cookie_token and hmac.compare_digest(cookie_token, self._ws_token):
             html_path = APP_DIR / "index.html"
@@ -826,6 +840,9 @@ class VirtualDisplayServer:
         )
 
     async def _handle_ws(self, request: web.Request) -> web.StreamResponse:
+        if not self._is_valid_host(request):
+            return web.Response(status=403, text="Forbidden")
+
         origin = request.headers.get("Origin", "")
         allowed_origins = {
             f"http://localhost:{self.port}",
