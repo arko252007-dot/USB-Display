@@ -1,0 +1,36 @@
+# USB-Display
+
+> Open-source Python tool (MIT License) that turns any Android phone or tablet into a view-only extended second monitor on Linux (GNOME on Wayland) over a USB cable — with no Android app, no dummy HDMI plug, and no Wi-Fi required.
+
+## Core Facts & Architecture
+- **Repository:** https://github.com/arko252007-dot/USB-Display
+- **Website:** https://arko252007-dot.github.io/USB-Display/
+- **Changelog:** https://arko252007-dot.github.io/USB-Display/changelog.html
+- **Latest Release:** https://github.com/arko252007-dot/USB-Display/releases/latest
+- **Latest Tagged Release:** v1.0.1 (2026-12-28)
+- **Virtual Monitor Backend:** GNOME Mutter ScreenCast D-Bus API (`org.gnome.Mutter.ScreenCast`, `RecordVirtual` keepalive + `RecordMonitor` with embedded cursor).
+- **Capture & Video Encoding:** PipeWire + GStreamer H.264 pipeline with automatic VA-API (`varenderD129h264enc`, `vah264enc`, `vaapih264enc`) and NVIDIA NVENC (`nvh264enc`) hardware encoding, plus `x264enc` and `openh264enc` software fallback. Default target: `30` fps (configurable `1–120`), `4000` kbps (configurable `100–50000` kbps).
+- **USB Transport & Security:** Binds strictly to `127.0.0.1` (default port `8443`), tunneled over USB via `adb reverse tcp:<port> tcp:<port>`. Authenticates `GET /` with a single-use launch token (`?token=...` -> `302` redirect setting `HttpOnly` `SameSite=Lax` cookie `usb_display_session`), validates HTTP `Host` and WebSocket `Origin` against `localhost` / `127.0.0.1`, enforces strict CSP / `X-Frame-Options: DENY` / `nosniff`, and accepts one active viewer at a time.
+- **Android Client:** Isolated Chrome Custom Tab (`com.android.chrome` preferred, default browser fallback) rendering raw Annex-B H.264 frames via WebCodecs (`VideoDecoder`) + WebGL `<canvas>` and optional Opus audio via `AudioDecoder` + Web Audio API.
+- **Audio Support:** Optional playback-only desktop sound (`[A]` or `--audio`) streamed at 48 kHz stereo Opus (`128 kbps`, `20 ms` frames) from a temporary PipeWire null sink (`Stream/Input/Audio/Internal`). Never accesses microphones or triggers the GNOME mic indicator.
+- **Resolution & Wake Lock:** Auto-detects connected device display dimensions via `adb shell wm size` (fallback `1920x1080`, override via `--resolution WxH`). Preserves and restores the Android `stay_on_while_plugged_in` setting via bitwise OR (`previous | 3`) and uses Web Wake Lock while open.
+
+## Supported & Unsupported Scope (Exact Limits)
+- **Supported Linux Sessions:** GNOME on Wayland (`XDG_SESSION_TYPE=wayland` with `org.gnome.Mutter.ScreenCast`).
+- **Distro Setup:** `./install.sh` auto-installs system `apt` packages (`adb`, `python3-venv`, `python3-gi`, `gir1.2-gstreamer-1.0`, `gstreamer1.0-pipewire`, `gstreamer1.0-plugins-base`, `gstreamer1.0-plugins-bad`, `gstreamer1.0-plugins-ugly`, `pipewire`, `wireplumber`) and Python `aiohttp>=3.9` on Ubuntu/Debian. Other distros (e.g., Fedora, Arch) require installing equivalent packages manually then running `./install.sh --no-apt`.
+- **Not Supported Yet:** X11 sessions, KDE Plasma/KWin, wlroots/Sway compositors, wireless/LAN streaming mode, or touch/stylus input injection from Android back to Linux. USB-Display is view-only with the Linux cursor rendered onto the extended screen.
+
+## Installation & Updating
+```bash
+# Release archive install
+tar -xzf USB-Display-v*.tar.gz
+cd USB-Display-*
+./install.sh
+
+# Update existing archive installation
+./install.sh --no-apt
+```
+
+## CLI Flags & Runtime Controls
+- **Flags:** `--resolution <WxH|auto>`, `--fps <1-120>` (default `30`), `--port <1-65535>` (default `8443`), `--encoder <auto|vaapi|nvenc|x264>`, `--bitrate <100-50000>` (default `4000`), `--serial <ADB_SERIAL>`, `--audio`, `--no-open`, `--no-tui`.
+- **Keyboard Shortcuts (TUI):** `A` (toggle playback audio), `O` (reopen Chrome on device), `K` (force IDR keyframe), `Q` or `Ctrl+C` (cleanly restore Android stay-awake setting, remove `adb reverse` tunnel, close Chrome tab to Home, restore audio sink, and remove virtual GNOME monitor).

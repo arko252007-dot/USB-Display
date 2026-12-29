@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://arko252007-dot.github.io/USB-Display/sitemap.xml
